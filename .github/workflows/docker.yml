@@ -1,0 +1,173 @@
+name: docker
+
+# Builds the two images of the wedding site and publishes them to Docker Hub as
+# ONE multi-arch manifest (linux/amd64 + linux/arm64), tagged "latest" plus the
+# commit SHA so a rollout can be pinned or rolled back.
+#
+# Why multi-arch: docker-compose.yml on the hosts pulls those tags, and the
+# production stack runs on
+#   192.168.1.13  blastpi5  -> linux/arm64 (Raspberry Pi 5)
+# The images used to be published for amd64 only. On the Pi an amd64 image runs
+# under QEMU emulation and the Python venv breaks at import time (dlib,
+# psycopg2 and numpy can no longer mmap their .so files), so the stack dies in a
+# crash-loop. Each architecture is therefore built on a NATIVE runner (no QEMU),
+# pushed by digest, and a final job stitches the digests into the multi-arch
+# manifest that "latest" points to.
+#
+# main is what the hosts run, so main is the only branch that publishes: a push
+# to main and a manual dispatch from main both push. Pull requests build without
+# pushing, which keeps a red branch from overwriting the image the host pulls.
+#
+# Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker
+# Hub access token with read/write scope, not the account password) and the
+# repository variable VITE_GOOGLE_CLIENT_ID (public OAuth client id, baked into
+# the frontend bundle at build time).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.image }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: sangheeandfabiowedding-backend
+            context: ./backend
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: sangheeandfabiowedding-backend
+            context: ./backend
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - image: sangheeandfabiowedding-frontend
+            context: ./frontend
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: sangheeandfabiowedding-frontend
+            context: ./frontend
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # On main the image is only pushed as a digest: the manifest job below
+      # turns the per-architecture digests into :latest and :<sha>.
+      - name: Build and push digest (${{ matrix.platform }})
+        if: github.ref == 'refs/heads/main'
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VITE_API_URL=
+            VITE_GOOGLE_CLIENT_ID=${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          outputs: type=image,name=blastbeng/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          # no provenance: the digest must be the image manifest itself, not an
+          # index wrapping it plus an attestation manifest
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build (${{ matrix.platform }}, no publish)
+        if: github.ref != 'refs/heads/main'
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VITE_API_URL=
+            VITE_GOOGLE_CLIENT_ID=${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Record digest
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p digests
+          echo "blastbeng/${{ matrix.image }}@${{ steps.build.outputs.digest }}" \
+            > "digests/${{ matrix.image }}-${{ matrix.arch }}.txt"
+          cat "digests/${{ matrix.image }}-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests
+          retention-days: 1
+
+  manifest:
+    name: ${{ matrix.image }} manifest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [sangheeandfabiowedding-backend, sangheeandfabiowedding-frontend]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+          path: digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        run: |
+          set -euo pipefail
+          sources=()
+          for file in digests/*.txt; do
+            read -r digest < "${file}"
+            sources+=("${digest}")
+          done
+          printf 'merging: %s\n' "${sources[@]}"
+          docker buildx imagetools create \
+            --tag "blastbeng/${{ matrix.image }}:latest" \
+            --tag "blastbeng/${{ matrix.image }}:${GITHUB_SHA}" \
+            "${sources[@]}"
+
+      - name: Inspect manifest
+        run: docker buildx imagetools inspect "blastbeng/${{ matrix.image }}:latest"
